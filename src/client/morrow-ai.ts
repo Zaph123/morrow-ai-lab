@@ -2,6 +2,19 @@ import { GoogleGenAI, type Schema } from "@google/genai";
 import { z } from "zod";
 
 // ============================================================================
+// MODEL REGISTRY (Tiered Routing Strategy)
+// ============================================================================
+// Rather than discarding fast/lite models on a paid plan, production AI apps
+// route tasks by complexity: frontier models for nuanced voice & reasoning,
+// lite models for high-throughput tasks and instant failover.
+export const MORROW_MODELS = {
+  frontier: "gemini-4-hydrogen",      // Best balance of frontier intelligence & voice nuance
+  reasoning: "gemini-4-argon",      // Efficient frontier reasoning & critique
+  fast: "gemini-3.5-flash-lite",    // Low-latency high-throughput worker
+  fallback: "gemini-3.1-flash-lite" // Ultra-fast safety-net fallback
+} as const;
+
+// ============================================================================
 // CONFIGURATION & METRICS TYPES
 // ============================================================================
 
@@ -120,16 +133,22 @@ export class MorrowAIClient {
   /**
    * 1. STRUCTURED GENERATION
    * Enforces type-safe schema validation with deterministic JSON output.
+   * If `geminiSchema` is omitted, automatically converts `options.schema` via
+   * Zod v4 `z.toJSONSchema()` so `.describe()` instructions reach Gemini directly.
    */
   async generateStructured<T>(options: {
     prompt: string;
     systemInstruction?: string;
     schema: z.ZodSchema<T>;
-    geminiSchema: Schema;
+    geminiSchema?: Schema;
     model?: string;
     temperature?: number;
   }): Promise<StructuredResult<T>> {
     const start = performance.now();
+
+    const schemaConfig = options.geminiSchema
+      ? { responseSchema: options.geminiSchema }
+      : { responseJsonSchema: toGeminiJsonSchema(options.schema) };
 
     const { result: response, modelUsed, retries } = await this.executeWithResilience(
       (model) =>
@@ -140,7 +159,7 @@ export class MorrowAIClient {
             systemInstruction: options.systemInstruction,
             temperature: options.temperature ?? 0.2, // Low temperature for schema fidelity
             responseMimeType: "application/json",
-            responseSchema: options.geminiSchema,
+            ...schemaConfig,
           },
         }),
       options.model
@@ -239,4 +258,40 @@ export class MorrowAIClient {
   get sdk(): GoogleGenAI {
     return this.ai;
   }
+}
+
+// ============================================================================
+// SCHEMA HELPER: Convert Zod v4 Schema -> Gemini-compatible JSON Schema
+// ============================================================================
+// Gemini's `responseJsonSchema` supports standard JSON Schema keywords including
+// `description`, `type`, `properties`, `required`, `enum`, `items`, `minItems`,
+// `maxItems`, etc., but rejects meta-fields like `$schema` or `maxLength`.
+const UNSUPPORTED_JSON_SCHEMA_KEYS = new Set([
+  "$schema",
+  "maxLength",
+  "minLength",
+  "pattern",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+]);
+
+function stripUnsupportedKeys(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map(stripUnsupportedKeys);
+  }
+  if (node !== null && typeof node === "object") {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (!UNSUPPORTED_JSON_SCHEMA_KEYS.has(key)) {
+        cleaned[key] = stripUnsupportedKeys(value);
+      }
+    }
+    return cleaned;
+  }
+  return node;
+}
+
+export function toGeminiJsonSchema<T>(schema: z.ZodSchema<T>): unknown {
+  const rawJsonSchema = z.toJSONSchema(schema);
+  return stripUnsupportedKeys(rawJsonSchema);
 }
